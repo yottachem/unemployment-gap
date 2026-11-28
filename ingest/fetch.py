@@ -19,7 +19,13 @@ def load_sources() -> dict:
     return yaml.safe_load((ROOT / "sources.yaml").read_text())
 
 
-def http_get(url: str, retries: int = 4, timeout: int = 120) -> bytes:
+TRANSIENT = (429, 500, 502, 503, 504)
+# FRED's fredgraph.csv sometimes 404s a valid series for a few minutes (CES3133450001 on 2026-11-26,
+# fine the next day), so a FRED 404 is retried like a 5xx.
+FRED_TRANSIENT = (404, *TRANSIENT)
+
+
+def http_get(url: str, retries: int = 4, timeout: int = 120, transient: tuple[int, ...] = TRANSIENT) -> bytes:
     for attempt in range(retries + 1):
         try:
             r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
@@ -27,7 +33,7 @@ def http_get(url: str, retries: int = 4, timeout: int = 120) -> bytes:
             if attempt == retries:
                 raise
         else:
-            if r.status_code not in (429, 500, 502, 503, 504) or attempt == retries:
+            if r.status_code not in transient or attempt == retries:
                 r.raise_for_status()
                 return r.content
         time.sleep(min(10 * 2**attempt, 120))
@@ -78,7 +84,7 @@ def main() -> None:
     sector_cps = {sid for s in src["sectors"] for sid in s["cps"] + s.get("cps_levels", [])} - set(src["fred"]["series"])
     sector_cps |= {i["ids"][0] for i in src["industries"]["list"] if i["via"] == "fred"}
     for sid in [*src["fred"]["series"], *sorted(sector_cps)]:
-        body = http_get(src["fred"]["url"].format(id=sid))
+        body = http_get(src["fred"]["url"].format(id=sid), transient=FRED_TRANSIENT)
         if not body.startswith(b"observation_date"):
             sys.exit(f"FRED {sid}: unexpected response")
         (RAW / f"fred_{sid}.csv").write_bytes(body)
